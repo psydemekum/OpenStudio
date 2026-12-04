@@ -1,0 +1,197 @@
+name: Sync AI DAW with OpenStudio stable
+
+on:
+  schedule:
+    - cron: '27 */6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ai-daw-stable-sync
+  cancel-in-progress: false
+
+env:
+  TARGET: codex/ai-daw
+  UPSTREAM: sdevil7th/OpenStudio
+
+jobs:
+  validate:
+    if: github.repository == 'psydemekum/OpenStudio' && github.ref == 'refs/heads/codex/ai-daw'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      base: ${{ steps.merge.outputs.base }}
+      candidate: ${{ steps.merge.outputs.candidate }}
+      release: ${{ steps.merge.outputs.release }}
+      bundle: ai-daw-sync-candidate-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Merge the latest stable application release
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Latest upstream release is not a stable application version."
+            exit 1
+          fi
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$tag"
+          release=$(git rev-parse 'FETCH_HEAD^{commit}')
+          base=$(git rev-parse HEAD)
+          changed=false
+          if git merge-base --is-ancestor "$release" HEAD; then
+            echo "Already includes [$tag](https://github.com/$UPSTREAM/releases/tag/$tag)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            if ! git merge --no-ff --no-commit "$release"; then
+              # Only merge conflicts can be handled below.
+              git rev-parse -q --verify MERGE_HEAD >/dev/null
+              test -n "$(git ls-files --unmerged)"
+            fi
+            # Keep the fork's CI and publishing configuration, including on workflow conflicts.
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            if [[ -n "$(git ls-files --unmerged)" ]]; then
+              {
+                echo "### Resolve conflicts for $tag"
+                echo
+                echo 'Use a clean checkout of the fork. The integration branch is still at its previous revision.'
+                echo
+                echo '~~~sh'
+                echo "git fetch origin $TARGET"
+                echo "git switch -c resolve-$tag origin/$TARGET"
+                echo "git fetch --no-tags https://github.com/$UPSTREAM.git refs/tags/$tag"
+                echo "git merge --no-ff --no-commit $release"
+                echo 'git restore --source=HEAD --staged --worktree -- .github/workflows'
+                echo '~~~'
+                echo 'Resolve and stage these files, run `npm --prefix frontend ci` and `npm --prefix frontend run build`, then commit the merge and open a PR into `codex/ai-daw`.'
+                echo
+                echo '~~~'
+                git diff --name-only --diff-filter=U
+                echo '~~~'
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Manual merge required for $tag. See the job summary for files and commands."
+              exit 1
+            fi
+            git commit -m "Merge OpenStudio $tag into $TARGET"
+            git branch ai-daw-tested HEAD
+            git bundle create "$RUNNER_TEMP/ai-daw.bundle" refs/heads/ai-daw-tested "^$base"
+            changed=true
+          fi
+          {
+            echo "changed=$changed"
+            echo "base=$base"
+            echo "candidate=$(git rev-parse HEAD)"
+            echo "release=$release"
+            echo "tag=$tag"
+            echo "short=$(git rev-parse --short=12 HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Save the exact candidate for promotion
+        if: steps.merge.outputs.changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ai-daw-sync-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ai-daw.bundle
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        with:
+          node-version-file: frontend/.nvmrc
+          package-manager-cache: false
+
+      - name: Build the fork frontend
+        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test -- atomicShortcutMutations globalLockStructuralActions automationAdvancedControls projectSaveSafety joinedMIDIIdentity midiExpressionOrder midiEditorTimelineRange timelineTimeSelectionEditing
+          npm run build
+          test -s dist/index.html
+
+      - name: Record source revisions and hashes of webui files
+        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        working-directory: frontend/dist
+        shell: python
+        env:
+          TAG: ${{ steps.merge.outputs.tag }}
+          RELEASE: ${{ steps.merge.outputs.release }}
+          CANDIDATE: ${{ steps.merge.outputs.candidate }}
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = Path("ai-daw-build.json")
+          files = {}
+          for path in sorted(Path(".").rglob("*")):
+              if path.is_file() and path != manifest:
+                  files[path.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+          metadata = {
+              "schemaVersion": 1,
+              "upstreamRepository": os.environ["UPSTREAM"],
+              "releaseTag": os.environ["TAG"],
+              "upstreamCommit": os.environ["RELEASE"],
+              "forkRepository": os.environ["GITHUB_REPOSITORY"],
+              "forkCommit": os.environ["CANDIDATE"],
+              "files": files,
+          }
+          manifest.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+      - name: Upload webui for the matching native release
+        if: steps.merge.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: AI-DAW-webui-${{ steps.merge.outputs.tag }}-${{ steps.merge.outputs.short }}
+          path: frontend/dist/
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 30
+
+  promote:
+    needs: validate
+    if: needs.validate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.validate.outputs.base }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.validate.outputs.bundle }}
+          path: ${{ runner.temp }}
+
+      - name: Fast-forward the integration branch to the validated commit
+        env:
+          BASE: ${{ needs.validate.outputs.base }}
+          CANDIDATE: ${{ needs.validate.outputs.candidate }}
+          RELEASE: ${{ needs.validate.outputs.release }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags "$RUNNER_TEMP/ai-daw.bundle" refs/heads/ai-daw-tested
+          test "$(git rev-parse FETCH_HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^1")" = "$BASE"
+          test "$(git rev-parse "$CANDIDATE^2")" = "$RELEASE"
+          git diff --exit-code "$BASE" "$CANDIDATE" -- .github/workflows
+          git push origin "$CANDIDATE:refs/heads/$TARGET"
+          echo "Updated \`$TARGET\` to \`$CANDIDATE\`." >> "$GITHUB_STEP_SUMMARY"

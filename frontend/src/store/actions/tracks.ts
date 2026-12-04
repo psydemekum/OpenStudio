@@ -35,6 +35,11 @@ interface TrackVolumeBatchEdit {
 }
 
 let activeTrackVolumeBatchEdit: TrackVolumeBatchEdit | null = null;
+let trackBatchMutationTail: Promise<void> = Promise.resolve();
+
+export function waitForTrackBatchMutations() {
+  return trackBatchMutationTail;
+}
 
 // Monitoring is shared by user commands and temporary NAM audition leases.
 // Serialize every native/UI monitor mutation so rapid clicks, shortcut repeats,
@@ -916,6 +921,7 @@ export const trackActions = (set: SetFn, get: GetFn) => ({
       };
 
       const globalLockAbort = new Error("Global Lock enabled while inserting tracks");
+      const hasAudioClips = newTracks.some(track => track.clips.length > 0);
       const addAll = async (respectGlobalLock = false) => {
         if (respectGlobalLock && get().globalLocked) return false;
         if (requestedIds.some((trackId) => get().tracks.some((track) => track.id === trackId))) return;
@@ -927,6 +933,14 @@ export const trackActions = (set: SetFn, get: GetFn) => ({
             addedIds.push(track.id);
             if (respectGlobalLock && get().globalLocked) throw globalLockAbort;
             await syncTrackCoreToBackend(track, { includeAddTrack: false });
+            if (track.instrumentPlugin && !await nativeBridge.loadInstrument(track.id, track.instrumentPlugin)) {
+              throw new Error(`Instrument rejected for ${track.name}: ${track.instrumentPlugin}`);
+            }
+            if (!await nativeBridge.setTrackVolume(track.id, track.volumeDB)
+                || !await nativeBridge.setTrackPan(track.id, track.pan)
+                || !await syncTrackMIDIClipsToBackend(track.id, track.midiClips || [], track.midiEffects || [])) {
+              throw new Error(`Mixer or MIDI schedule rejected for ${track.name}`);
+            }
             if (respectGlobalLock && get().globalLocked) throw globalLockAbort;
           }
           if (respectGlobalLock && get().globalLocked) throw globalLockAbort;
@@ -934,11 +948,15 @@ export const trackActions = (set: SetFn, get: GetFn) => ({
             tracks: [...current.tracks, ...newTracks],
             isModified: true,
           }));
+          if (hasAudioClips) await get().syncClipsWithBackend();
           for (const [index, track] of get().tracks.entries()) {
             await nativeBridge.reorderTrack(track.id, index).catch(() => false);
           }
         } catch (error) {
+          const published = get().tracks.some(track => addedIds.includes(track.id));
+          if (published) set(current => ({ tracks: current.tracks.filter(track => !addedIds.includes(track.id)) }));
           await Promise.all(addedIds.map((trackId) => nativeBridge.removeTrack(trackId).catch(() => false)));
+          if (published && hasAudioClips) await get().syncClipsWithBackend();
           throw error;
         }
         return true;
@@ -949,6 +967,7 @@ export const trackActions = (set: SetFn, get: GetFn) => ({
           ...selectionBefore,
           isModified: true,
         }));
+        if (hasAudioClips) await get().syncClipsWithBackend();
         for (const trackId of [...requestedIds].reverse()) {
           await nativeBridge.removeTrack(trackId).catch(() => false);
         }
@@ -967,7 +986,8 @@ export const trackActions = (set: SetFn, get: GetFn) => ({
 
       let backendQueue = Promise.resolve();
       const enqueue = (description: string, work: () => Promise<void>) => {
-        backendQueue = backendQueue.then(work, work).catch(logBridgeError(description));
+        trackBatchMutationTail = backendQueue.then(work, work);
+        backendQueue = trackBatchMutationTail.catch(logBridgeError(description));
       };
       commandManager.push({
         type: "ADD_TRACKS_BATCH",
@@ -1885,7 +1905,8 @@ export const trackActions = (set: SetFn, get: GetFn) => ({
         },
       };
 
-      commandManager.execute(command);
+      await command.execute();
+      commandManager.push(command);
       set({ canUndo: commandManager.canUndo(), canRedo: commandManager.canRedo() });
     },
 

@@ -1,4 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
+import { importSampleOnNewTrack } from "../aiDawGateway";
+import { useSampleBrowser } from "../aiDawSampleBrowser";
 import {
   Folder,
   File,
@@ -72,6 +74,7 @@ export function MediaExplorer({ isVisible, onClose }: MediaExplorerProps) {
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState("");
   const [previewingPath, setPreviewingPath] = useState<string | null>(null);
+  const sampleBrowser = useSampleBrowser(isVisible, setPreviewingPath);
   const [showRecent, setShowRecent] = useState(false);
   const [, setDraggedFile] = useState<FileEntry | null>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
@@ -173,6 +176,10 @@ export function MediaExplorer({ isVisible, onClose }: MediaExplorerProps) {
       const trackId =
         state.selectedTrackIds[0] ||
         state.tracks.find((t) => t.type === "audio")?.id;
+      if (sampleBrowser.matches(entry.path, "") && !state.tracks.some(track => track.id === trackId && track.type === "audio")) {
+        void importSampleOnNewTrack(entry.path).catch(error => state.showToast(String(error), "error"));
+        return;
+      }
       if (trackId) {
         state.importMedia(entry.path, trackId, state.transport.currentTime);
       }
@@ -181,6 +188,7 @@ export function MediaExplorer({ isVisible, onClose }: MediaExplorerProps) {
 
   const handlePreview = (entry: FileEntry, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (sampleBrowser.preview(entry.path, previewingPath === entry.path)) return;
     if (previewingPath === entry.path) {
       nativeBridge.stopPreview();
       setPreviewingPath(null);
@@ -200,7 +208,7 @@ export function MediaExplorer({ isVisible, onClose }: MediaExplorerProps) {
 
   const filteredFiles = files.filter((f) => {
     if (!filter) return true;
-    return f.name.toLowerCase().includes(filter.toLowerCase());
+    return f.name.toLowerCase().includes(filter.toLowerCase()) || sampleBrowser.matches(f.path, filter);
   });
 
   // Sort: directories first, then by name
@@ -276,6 +284,17 @@ export function MediaExplorer({ isVisible, onClose }: MediaExplorerProps) {
         </div>
       )}
 
+      {sampleBrowser.folders.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1 px-1 py-1 border-b border-neutral-700" role="group" aria-label="Maschine-Samples">
+          <span className="text-[9px] text-neutral-400 px-1">Maschine</span>
+          {sampleBrowser.folders.map(folder => (
+            <Button key={folder.path} variant="ghost" size="sm" aria-pressed={mediaExplorerPath === folder.path} title={folder.path}
+              onClick={() => { setFilter(""); setShowRecent(false); void loadDirectory(folder.path); }}>
+              {folder.name}
+            </Button>
+          ))}
+        </div>
+      )}
       {/* Search/Filter */}
       <div className="px-1 py-1 shrink-0">
         <div className="relative">

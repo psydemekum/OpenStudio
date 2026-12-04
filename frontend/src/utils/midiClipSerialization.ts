@@ -19,6 +19,7 @@ function visibleWindow(clip: MIDIClip) {
 function sourceLoopLength(clip: MIDIClip): number | null {
   if (clip.loopEnabled === false) return null;
   const loopLength = getMIDIClipSourceLoopLength(clip);
+  if (clip.loopEnabled === true && loopLength > 0 && visibleWindow(clip).end > loopLength) return loopLength;
   return loopLength > 0 && loopLength < Math.max(0, clip.duration || 0) - 0.000001
     ? loopLength
     : null;

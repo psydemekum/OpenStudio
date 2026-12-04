@@ -1101,7 +1101,7 @@ function getReplacementClips(split: any) {
   return split.replacementClips || [split.leftClip, split.rightClip];
 }
 
-function createTimelineSplitAtTimes(entry: any, splitTimes: readonly number[]) {
+export function createTimelineSplitAtTimes(entry: any, splitTimes: readonly number[]) {
   const replacementClips = [entry.clip];
   for (const splitTime of [...new Set(splitTimes)].sort((a, b) => a - b)) {
     const index = replacementClips.findIndex((clip) => clipContainsSplitTime(clip, splitTime));

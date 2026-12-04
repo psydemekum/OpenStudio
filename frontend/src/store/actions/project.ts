@@ -1041,6 +1041,7 @@ export const projectActions = (set: SetFn, get: GetFn) => ({
             trackFXStates,
             trackFXSidechains,
             instrumentPlugin: track.instrumentPlugin,
+            aiDawInstrumentState: await (await import("../../aiDawParameters")).captureBuiltInInstrumentState(track),
             instrumentState,
             automationLanes: serializeAutomationLanesForProject(track.automationLanes),
             automationSafeParams: track.automationSafeParams ?? [],
@@ -1979,6 +1980,13 @@ export const projectActions = (set: SetFn, get: GetFn) => ({
                 .catch(logBridgeError("midi load sync"));
             }
 
+            if (!bypassFX && trackData.aiDawInstrumentState !== undefined) {
+              try {
+                await (await import("../../aiDawParameters")).restoreBuiltInInstrumentState(frontendTrack, trackData.aiDawInstrumentState);
+              } catch (error) {
+                pluginRestoreIssues.push(frontendTrack.name + ": " + String(error));
+              }
+            }
             set((state) => ({ tracks: [...state.tracks, frontendTrack] }));
             notifyFXChainChanged({ trackId: frontendTrack.id, chainType: "input" });
             notifyFXChainChanged({ trackId: frontendTrack.id, chainType: "track" });

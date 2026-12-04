@@ -390,6 +390,8 @@ async function bootstrap() {
     RootComponent = rootModule.default;
   } else {
     const rootModule = await import("./App.tsx");
+    const { installAiDawGateway } = await import("./aiDawGateway");
+    installAiDawGateway();
     RootComponent = rootModule.default;
   }
 

@@ -12,6 +12,7 @@ import { clearPluginParameterManifests, registerPluginParameterManifest, retireP
 import { savedAutomationAddress, resolveSavedSafeParameter } from "../../utils/automationRecovery";
 import type { Command } from "../commands/CommandManager";
 import { commandManager } from "../commands";
+import { observeInstrumentHistory, restoreTrackBeforePlugin } from "../../aiDawInstruments";
 import { logBridgeError } from "../../utils/bridgeErrorHandler";
 import {
   getFXChainSlots,
@@ -1520,7 +1521,7 @@ export const automationActions = (set: SetFn, get: GetFn) => (bindAutomationSync
         description: "Load instrument",
         timestamp: Date.now(),
         execute: async () => {
-          await nativeBridge.loadInstrument(trackId, pluginPath);
+          if (!await nativeBridge.loadInstrument(trackId, pluginPath)) throw new Error("Could not reload instrument " + pluginPath);
           applyInstrumentAutomationLanes(set, get, trackId, []);
           get().updateTrack(trackId, { type: "instrument", instrumentPlugin: pluginPath, builtInInstrument: undefined });
           await get().syncMIDITrackToBackend?.(trackId, { debounce: false });
@@ -1528,13 +1529,13 @@ export const automationActions = (set: SetFn, get: GetFn) => (bindAutomationSync
         },
         undo: async () => {
           if (previousPlugin) {
-            await nativeBridge.loadInstrument(trackId, previousPlugin);
-            if (previousState) await nativeBridge.setInstrumentState(trackId, previousState);
+            if (!await nativeBridge.loadInstrument(trackId, previousPlugin)) throw new Error("Could not restore instrument " + previousPlugin);
+            if (previousState && !await nativeBridge.setInstrumentState(trackId, previousState)) throw new Error("Could not restore instrument state");
             applyInstrumentAutomationLanes(set, get, trackId, previousLanes, previousSafe);
             get().updateTrack(trackId, { type: "instrument", instrumentPlugin: previousPlugin, builtInInstrument: undefined });
             notifyInstrumentChanged({ trackId, instrumentPlugin: previousPlugin });
           } else {
-            await nativeBridge.removeInstrument(trackId);
+            await restoreTrackBeforePlugin(track);
             get().updateTrack(trackId, { type: previousType || "midi", instrumentPlugin: undefined, builtInInstrument: track.builtInInstrument });
             applyInstrumentAutomationLanes(set, get, trackId, previousLanes, previousSafe);
             notifyInstrumentChanged({ trackId, instrumentPlugin: undefined });
@@ -1542,7 +1543,7 @@ export const automationActions = (set: SetFn, get: GetFn) => (bindAutomationSync
           await get().syncMIDITrackToBackend?.(trackId, { debounce: false });
         },
       };
-      commandManager.push(command);
+      commandManager.push(observeInstrumentHistory(command));
       set({ canUndo: commandManager.canUndo(), canRedo: commandManager.canRedo() });
       return true;
     },
@@ -1594,7 +1595,7 @@ export const automationActions = (set: SetFn, get: GetFn) => (bindAutomationSync
           applyInstrumentAutomationLanes(set, get, trackId, []);
           await nativeBridge.clearTrackSamplerSample(trackId).catch(() => false);
           await nativeBridge.setTrackType(trackId, "instrument").catch(() => false);
-          await nativeBridge.setBuiltInPluginParam({ trackId, chain: "instrument", fxIndex: -1 }, "instrumentMode", mode);
+          if (!await nativeBridge.setBuiltInPluginParam({ trackId, chain: "instrument", fxIndex: -1 }, "instrumentMode", mode)) throw new Error("Could not reload built-in instrument");
           get().updateTrack(trackId, {
             type: "instrument",
             instrumentPlugin: undefined,
@@ -1607,8 +1608,8 @@ export const automationActions = (set: SetFn, get: GetFn) => (bindAutomationSync
         },
         undo: async () => {
           if (previousPlugin) {
-            await nativeBridge.loadInstrument(trackId, previousPlugin);
-            if (previousPluginState) await nativeBridge.setInstrumentState(trackId, previousPluginState);
+            if (!await nativeBridge.loadInstrument(trackId, previousPlugin)) throw new Error("Could not restore instrument " + previousPlugin);
+            if (previousPluginState && !await nativeBridge.setInstrumentState(trackId, previousPluginState)) throw new Error("Could not restore instrument state");
             applyInstrumentAutomationLanes(set, get, trackId, previousLanes, previousSafe);
             get().updateTrack(trackId, {
               type: previousType || "instrument",
@@ -1645,7 +1646,7 @@ export const automationActions = (set: SetFn, get: GetFn) => (bindAutomationSync
           await get().syncMIDITrackToBackend?.(trackId, { debounce: false });
         },
       };
-      commandManager.push(command);
+      commandManager.push(observeInstrumentHistory(command));
       set({ canUndo: commandManager.canUndo(), canRedo: commandManager.canRedo() });
       return true;
     },
